@@ -49,6 +49,34 @@ async def test_same_job_twice_in_one_batch_is_stored_once():
     assert titles == ["Senior Data Engineer", "Staff Data Engineer"]
 
 
+async def test_job_moved_to_a_new_link_does_not_block_the_batch():
+    """A company moved a job to a new link and title but kept its id. The
+    insert broke the one-job-per-id rule and took every new company-board
+    job down with it, each day from 2026-11-28."""
+    from app.core.database import engine
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    async with engine.begin() as conn:
+        await _reset(conn)
+
+    base = {"source_name": "curated", "source_type": "ats", "company": "Acme", "raw_description": ""}
+    await _ingest_raw_jobs([
+        {**base, "external_id": "id-1", "title": "Product Manager", "job_url": "https://jobs.example.com/acme/1"},
+    ])
+    await _ingest_raw_jobs([
+        {**base, "external_id": "id-1", "title": "Principal Product Manager", "job_url": "https://acme.example.com/careers/1"},
+        {**base, "external_id": "id-2", "title": "Data Engineer", "job_url": "https://acme.example.com/careers/2"},
+        {**base, "external_id": "id-2", "title": "Data Engineer II", "job_url": "https://acme.example.com/careers/2b"},
+    ])
+
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text("SELECT external_id, job_url FROM jobs ORDER BY external_id"))).all()
+    assert [tuple(r) for r in rows] == [
+        ("id-1", "https://acme.example.com/careers/1"),
+        ("id-2", "https://acme.example.com/careers/2"),
+    ]
+
+
 @pytest.fixture
 async def client():
     from app.main import app
