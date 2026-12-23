@@ -37,13 +37,19 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     # 30-50s loop into ~2s.
     async with create_worker_session()() as db:
         seen_rows = await db.execute(
-            select(Job.id, Job.canonical_hash, Job.job_url).where(
-                Job.status.notin_(["raw"])
-            )
+            select(Job.id, Job.canonical_hash, Job.job_url, Job.external_id, JobSource.name, Job.status)
+            .outerjoin(JobSource, JobSource.id == Job.source_id)
         )
         ids_by_hash: dict[str, list] = {}
         ids_by_url: dict[str, list] = {}
-        for job_id, h, u in seen_rows.all():
+        # The table allows one job per source and external id, so a job a
+        # company moved to a new link and title is found by its id.
+        id_by_external: dict[tuple[str, str], uuid.UUID] = {}
+        for job_id, h, u, ext, source_name, status in seen_rows.all():
+            if ext and source_name:
+                id_by_external[(source_name, ext)] = job_id
+            if status == "raw":
+                continue
             if h:
                 ids_by_hash.setdefault(h, []).append(job_id)
             if u:
@@ -54,6 +60,8 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     still_listed: set = set()
     batch_hashes: set[str] = set()
     batch_urls: set[str] = set()
+    batch_external: set[tuple[str, str]] = set()
+    moved: dict = {}
     for raw in jobs:
         # Compute the same fingerprint we'd compute downstream.
         company = raw.get("company", "Unknown")
@@ -66,17 +74,32 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
         matches = ids_by_hash.get(canonical_hash, []) + (
             ids_by_url.get(normalized_url, []) if normalized_url else []
         )
+        external_key = (raw.get("source_name", "unknown"), str(raw.get("external_id") or ""))
+        known_id = id_by_external.get(external_key) if external_key[1] else None
         if matches:
             still_listed.update(matches)
+            pre_skipped += 1
+            continue
+        if known_id is not None:
+            # Same job, new link. Keep the new link, so the next board read
+            # finds it by link, takes its new title and reopens it if closed.
+            still_listed.add(known_id)
+            if normalized_url:
+                moved[known_id] = (normalized_url, raw.get("apply_url"))
             pre_skipped += 1
             continue
         # The same job twice in this batch (two sources, or a source that
         # repeats itself): keep the first. Checking only against the
         # database let 113 exact copies in.
-        if canonical_hash in batch_hashes or (normalized_url and normalized_url in batch_urls):
+        if (
+            canonical_hash in batch_hashes
+            or (normalized_url and normalized_url in batch_urls)
+            or (external_key[1] and external_key in batch_external)
+        ):
             pre_skipped += 1
             continue
         batch_hashes.add(canonical_hash)
+        batch_external.add(external_key)
         if normalized_url:
             batch_urls.add(normalized_url)
         # Stash the precomputed values so we don't recompute them.
@@ -99,7 +122,12 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
                 await db.execute(
                     update(Job).where(Job.id.in_(ids[start:start + 1000])).values(last_seen_at=now)
                 )
+            for job_id, (job_url, apply_url) in moved.items():
+                values = {"job_url": job_url, **({"apply_url": apply_url} if apply_url else {})}
+                await db.execute(update(Job).where(Job.id == job_id).values(**values))
             await db.commit()
+        if moved:
+            logger.info("%d known jobs moved to a new link", len(moved))
 
     async with create_worker_session()() as db:
         stored = 0
