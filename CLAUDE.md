@@ -222,10 +222,12 @@ The website (`NEXT_PUBLIC_API_URL`) uses the Railway backend: no time limit on r
 - Cron endpoints refuse every request until `CRON_SECRET` is set
 
 ### Scheduler on Railway
-Service `scheduler` in the same project is a Railway cron service: every 30 minutes (`*/30 * * * *`) it runs `python scripts/scheduled_tasks.py` from the backend image and exits. That script calls the backend's cron endpoints: discovery at 06:00 (`discover-fast`) and 06:30 UTC (`discover-remote`), and on every run `enrich`, `resolve-apply-links`, `job-alert-details`, `expire-stale`, `send-digests`, `prepare-applications`, `rescore-outdated` and, when `REVIEWS_PER_USER_PER_DAY` > 0, `review-top-matches`.
+Service `scheduler` in the same project is a Railway cron service: every 30 minutes (`*/30 * * * *`) it runs `python scripts/scheduled_tasks.py` from the backend image and exits. That script calls the backend's cron endpoints: discovery at 06:00 (`discover-fast`) and 06:30 UTC (`discover-remote`), and on every run `score-backlog`, `enrich`, `resolve-apply-links`, `job-alert-details`, `expire-stale`, `send-digests`, `prepare-applications`, `rescore-outdated` and, when `REVIEWS_PER_USER_PER_DAY` > 0, `review-top-matches`.
 - **Env vars**: `BACKEND_URL` (`https://${{backend.RAILWAY_PUBLIC_DOMAIN}}`), `CRON_SECRET` (`${{backend.CRON_SECRET}}`), `ENRICH_JOBS_PER_RUN` (25), `REVIEWS_PER_USER_PER_DAY` (0). Both references point at the backend service, so there's one secret to rotate
 - **Run by hand**: `python scripts/scheduled_tasks.py --discovery both` runs discovery regardless of the time. `.github/workflows/scheduled-grading.yml` remains as a manual fallback (workflow_dispatch only)
 - Railway skips a run while the previous one is still going, and each run's log shows every endpoint's response
+- A run fails (Railway emails "Deploy Crashed") when a step fails, and also when a step answers 200 but one of its job sites or one user's scoring says anything but `ok`. The log names it on a `FAILED` line. Job site runners in `discovery_tasks.py` must raise, not only log: swallowed errors hid that no company-board job was saved from 2026-11-29 to 2026-12-23
+- Users are scored one at a time after discovery (`quick_score_all_users`), 300 jobs each at most; `score-backlog` picks up the rest on the next runs
 
 ### Frontend project
 - **Root directory**: `frontend`

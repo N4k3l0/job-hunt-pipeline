@@ -251,7 +251,7 @@ async def admin_run_discovery(admin: AdminUser):
 
     pairs = await asyncio.gather(*(_run_one(n, r) for n, r in runners))
     results = dict(pairs)
-    scoring = await quick_score_all_users(per_user_timeout=10)
+    scoring = await quick_score_all_users()
     return {"status": "complete", "results": results, "scoring": scoring}
 
 

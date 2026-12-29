@@ -48,6 +48,7 @@ def test_run_calls_endpoints_in_order(monkeypatch):
     assert calls == [
         ("https://backend.example.app", "/api/v1/cron/discover-fast"),
         ("https://backend.example.app", "/api/v1/cron/discover-remote"),
+        ("https://backend.example.app", "/api/v1/cron/score-backlog"),
         ("https://backend.example.app", "/api/v1/cron/enrich?limit=40"),
         ("https://backend.example.app", "/api/v1/cron/resolve-apply-links?limit=100"),
         ("https://backend.example.app", "/api/v1/cron/job-alert-details?limit=10"),
@@ -100,3 +101,29 @@ def test_other_failures_are_not_repeated(monkeypatch):
     asked, waits = _answers(monkeypatch, (False, 500, "HTTP 500: oops"))
     assert scheduled_tasks.call("https://b", "s", "/api/v1/cron/enrich", 5) is False
     assert len(asked) == 1 and waits == []
+
+
+def test_a_job_site_that_failed_fails_the_step_and_is_named(monkeypatch, capsys):
+    # The backend carries on without the site and still answers 200.
+    _answers(monkeypatch, (True, 200, '{"results": {"curated": "error in 9s: IntegrityError", "arbeitnow": "ok (3.1s)"}}'))
+    assert scheduled_tasks.call("https://b", "s", "/api/v1/cron/discover-fast", 5) is False
+    out = capsys.readouterr().out
+    assert "[FAILED] /api/v1/cron/discover-fast" in out
+    assert "FAILED results curated: error in 9s: IntegrityError" in out
+    assert "FAILED results arbeitnow" not in out
+
+
+def test_scoring_that_ran_out_of_time_fails_the_step(monkeypatch):
+    _answers(monkeypatch, (True, 200, '{"results": {"curated": "ok (9.0s)"}, "scoring": {"user-1": "timeout after 20s"}}'))
+    assert scheduled_tasks.call("https://b", "s", "/api/v1/cron/discover-fast", 5) is False
+
+
+@pytest.mark.parametrize("answer", [
+    '{"results": {"curated": "ok (9.0s)"}, "scoring": {"user-1": "ok (4.2s)"}}',
+    '{"version": 6, "rescored": {}, "still_outdated": 0}',
+    '{"selected": 25, "failed": 0, "errors": [], "paused": true}',
+    '[]',
+])
+def test_other_answers_are_fine(monkeypatch, answer):
+    _answers(monkeypatch, (True, 200, answer))
+    assert scheduled_tasks.call("https://b", "s", "/api/v1/cron/any", 5) is True

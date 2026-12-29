@@ -249,14 +249,19 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     return stored, skipped
 
 
-async def quick_score_all_users(per_user_timeout: int = 12) -> dict[str, str]:
-    """Run a single bounded scoring pass for every user, in parallel.
+async def quick_score_all_users(per_user_timeout: int = 20) -> dict[str, str]:
+    """Run a single bounded scoring pass for every user, one after another.
 
     Called by cron handlers AFTER their sources finish, so ingest stays
     cheap and scoring is its own budget. Each user's pass is capped by
     the batch scorer (limit 300 newest unscored), and the wait_for here
-    caps wall time per user — together they keep a misbehaving user from
-    starving the others.
+    caps wall time per user, so a misbehaving user can't starve the
+    others.
+
+    One user takes about 4 seconds. All of them at once, with 10 seconds
+    each, slowed each other down until every one ran out of time: most
+    jobs added from 2026-11-30 to 2026-12-22 were never scored, so nobody
+    saw them.
     """
     import time
     from app.workers.scoring_tasks import _batch_score_async
@@ -265,21 +270,20 @@ async def quick_score_all_users(per_user_timeout: int = 12) -> dict[str, str]:
         users_result = await db.execute(select(User.id))
         user_ids = [str(row[0]) for row in users_result.all()]
 
-    async def score_one(uid: str) -> tuple[str, str]:
+    results: dict[str, str] = {}
+    for uid in user_ids:
         started = time.monotonic()
         try:
             await asyncio.wait_for(
                 _batch_score_async(uid, rescore_all=False),
                 timeout=per_user_timeout,
             )
-            return uid, f"ok ({time.monotonic() - started:.1f}s)"
+            results[uid] = f"ok ({time.monotonic() - started:.1f}s)"
         except asyncio.TimeoutError:
-            return uid, f"timeout after {time.monotonic() - started:.0f}s"
+            results[uid] = f"timeout after {time.monotonic() - started:.0f}s"
         except Exception as e:  # noqa: BLE001
-            return uid, f"error: {type(e).__name__}: {e}"
-
-    results = await asyncio.gather(*(score_one(uid) for uid in user_ids))
-    return dict(results)
+            results[uid] = f"error: {type(e).__name__}: {e}"
+    return results
 
 
 # ── Keyword Collection ────────────────────────────────────────────────────────
@@ -470,6 +474,7 @@ async def _run_remoteok_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("RemoteOK discovery failed: %s", e)
+        raise
 
 
 # ── Arbeitnow ────────────────────────────────────────────────────────────────
@@ -488,6 +493,7 @@ async def _run_arbeitnow_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Arbeitnow discovery failed: %s", e)
+        raise
 
 
 # ── JSearch ──────────────────────────────────────────────────────────────────
@@ -513,6 +519,7 @@ async def _run_jsearch_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("JSearch discovery failed: %s", e)
+        raise
 
 
 # ── Himalayas (Nigeria-friendly remote board) ────────────────────────────────
@@ -528,6 +535,7 @@ async def _run_himalayas_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Himalayas discovery failed: %s", e)
+        raise
 
 
 # ── Remotive (Nigeria-friendly remote board) ─────────────────────────────────
@@ -543,6 +551,7 @@ async def _run_remotive_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Remotive discovery failed: %s", e)
+        raise
 
 
 # ── WeWorkRemotely (RSS) ─────────────────────────────────────────────────────
@@ -558,6 +567,7 @@ async def _run_weworkremotely_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("WeWorkRemotely discovery failed: %s", e)
+        raise
 
 
 # ── Undutchables (NL specialist recruiter; Firecrawl scrape) ─────────────────
@@ -595,6 +605,7 @@ async def _run_undutchables_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Undutchables discovery failed: %s", e)
+        raise
 
 
 # ── Curated companies (Greenhouse / Lever / Ashby direct) ───────────────────
@@ -633,6 +644,7 @@ async def _run_curated_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Curated discovery failed: %s", e)
+        raise
 
 
 # ── DailyRemote (Cloudflare-gated remote board, ld+json scraping) ────────────
@@ -648,6 +660,7 @@ async def _run_dailyremote_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("DailyRemote discovery failed: %s", e)
+        raise
 
 
 # ── Working Nomads (public JSON feed, no auth) ────────────────────────────────
@@ -666,6 +679,7 @@ async def _run_workingnomads_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Working Nomads discovery failed: %s", e)
+        raise
 
 
 # ── Wellfound (formerly AngelList — startups via Firecrawl) ──────────────────
@@ -701,6 +715,7 @@ async def _run_wellfound_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Wellfound discovery failed: %s", e)
+        raise
 
 
 # ── Jobberman (Nigeria's largest job board, plain HTML scrape) ──────────────
@@ -735,6 +750,7 @@ async def _run_jobberman_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("Jobberman discovery failed: %s", e)
+        raise
 
 
 # ── MyJobMag (Nigeria #2; JS-rendered, Firecrawl required) ──────────────────
@@ -768,3 +784,4 @@ async def _run_myjobmag_async():
             await _ingest_raw_jobs(jobs)
     except Exception as e:
         logger.error("MyJobMag discovery failed: %s", e)
+        raise
