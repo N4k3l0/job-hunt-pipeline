@@ -76,9 +76,9 @@ async def _run_all_concurrent(runners: list[tuple[str, callable]]) -> dict[str, 
 async def cron_discover_fast(authorization: str | None = Header(None)):
     """Curated companies (highest-signal) + Arbeitnow + JSearch, then a
     bounded quick-score pass for every user. All runners are awaited
-    concurrently — slow / failing sources can't starve fast ones, and each
-    runner wraps its own try/except so one failing source doesn't kill the
-    whole cron tick.
+    concurrently — slow / failing sources can't starve fast ones, and
+    _run_one catches each one's errors, so one failing source doesn't kill
+    the whole cron tick and still shows up as failed in the answer.
     """
     _verify_cron(authorization)
 
@@ -94,7 +94,7 @@ async def cron_discover_fast(authorization: str | None = Header(None)):
         ("arbeitnow", _run_arbeitnow_async),
         ("jsearch", _run_jsearch_async),
     ])
-    scoring = await quick_score_all_users(per_user_timeout=10)
+    scoring = await quick_score_all_users()
 
     # Piggyback URL verification on the daily cron — Vercel Hobby caps
     # at 2 cron slots and both are used for discovery. Probing 30 jobs/
@@ -153,7 +153,7 @@ async def cron_discover_remote(authorization: str | None = Header(None)):
         ("jobberman", _run_jobberman_async),
         ("myjobmag", _run_myjobmag_async),
     ])
-    scoring = await quick_score_all_users(per_user_timeout=10)
+    scoring = await quick_score_all_users()
     return {"status": "complete", "results": results, "scoring": scoring}
 
 
