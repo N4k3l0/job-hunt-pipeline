@@ -19,6 +19,10 @@ from app.services.parsing.normalizer import (
 
 logger = logging.getLogger(__name__)
 
+# The companies' own job boards. What they list is open for certain; other
+# sites go on listing jobs that have closed.
+COMPANY_BOARDS = "curated"
+
 
 async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     """Process a batch of raw job dicts through the pipeline.
@@ -37,7 +41,8 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     # 30-50s loop into ~2s.
     async with create_worker_session()() as db:
         seen_rows = await db.execute(
-            select(Job.id, Job.canonical_hash, Job.job_url, Job.external_id, JobSource.name, Job.status)
+            select(Job.id, Job.canonical_hash, Job.job_url, Job.external_id, JobSource.name, Job.status,
+                   Job.discovered_at)
             .outerjoin(JobSource, JobSource.id == Job.source_id)
         )
         ids_by_hash: dict[str, list] = {}
@@ -45,7 +50,12 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
         # The table allows one job per source and external id, so a job a
         # company moved to a new link and title is found by its id.
         id_by_external: dict[tuple[str, str], uuid.UUID] = {}
-        for job_id, h, u, ext, source_name, status in seen_rows.all():
+        found_at: dict[uuid.UUID, datetime] = {}
+        closed: set[uuid.UUID] = set()
+        for job_id, h, u, ext, source_name, status, discovered_at in seen_rows.all():
+            found_at[job_id] = discovered_at
+            if status == "expired":
+                closed.add(job_id)
             if ext and source_name:
                 id_by_external[(source_name, ext)] = job_id
             if status == "raw":
@@ -62,6 +72,7 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
     batch_urls: set[str] = set()
     batch_external: set[tuple[str, str]] = set()
     moved: dict = {}
+    reopened: dict[uuid.UUID, dict] = {}
     for raw in jobs:
         # Compute the same fingerprint we'd compute downstream.
         company = raw.get("company", "Unknown")
@@ -76,7 +87,21 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
         )
         external_key = (raw.get("source_name", "unknown"), str(raw.get("external_id") or ""))
         known_id = id_by_external.get(external_key) if external_key[1] else None
-        if matches:
+        if (
+            matches
+            and external_key[0] == COMPANY_BOARDS
+            and closed.issuperset(matches)
+            and (known_id is None or known_id in matches)
+        ):
+            # The company lists a job we closed again, under a new link.
+            # Only marking it as seen left it closed, so nobody saw it: 26
+            # jobs on 2026-12-30. Open the newest copy as the new posting.
+            job_id = known_id or max(matches, key=found_at.__getitem__)
+            reopened[job_id] = raw | {"job_url": normalized_url}
+            closed.discard(job_id)
+            pre_skipped += 1
+            continue
+        if matches and (known_id is None or known_id in matches or not closed.issuperset(matches)):
             still_listed.update(matches)
             pre_skipped += 1
             continue
@@ -128,6 +153,9 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
             await db.commit()
         if moved:
             logger.info("%d known jobs moved to a new link", len(moved))
+
+    if reopened:
+        await _reopen_as_new(reopened)
 
     async with create_worker_session()() as db:
         stored = 0
@@ -246,7 +274,36 @@ async def _ingest_raw_jobs(jobs: list[dict]) -> tuple[int, int]:
         await db.commit()
         logger.info("Ingestion complete: %d stored, %d duplicates skipped", stored, skipped)
 
+    if reopened:
+        # Their scores are from the old posting, maybe an older version.
+        from app.workers.scoring_tasks import rescore_jobs_for_all_users
+        await rescore_jobs_for_all_users(list(reopened))
+
     return stored, skipped
+
+
+async def _reopen_as_new(listings: dict[uuid.UUID, dict]) -> None:
+    """Open closed jobs again as the posting that lists them now: its link,
+    its text (trim_jobs empties a closed job's) and today's date. The app's
+    picks, the job reader and the daily email all go by the date a job was
+    found. What users did with a job, dismissing it included, stays."""
+    from sqlalchemy import update
+
+    now = datetime.now(timezone.utc)
+    async with create_worker_session()() as db:
+        for job_id, raw in listings.items():
+            values = {
+                "status": "scored", "apply_url": raw.get("apply_url"),
+                "discovered_at": now, "last_seen_at": now, "posted_at": None,
+            }
+            if raw.get("job_url"):
+                values["job_url"] = raw["job_url"]
+            if raw.get("raw_description"):
+                # raw_description_en was a translation of the old text.
+                values |= {"raw_description": raw["raw_description"], "raw_description_en": None}
+            await db.execute(update(Job).where(Job.id == job_id, Job.status == "expired").values(**values))
+        await db.commit()
+    logger.info("%d closed jobs reopened: their company lists them again", len(listings))
 
 
 async def quick_score_all_users(per_user_timeout: int = 20) -> dict[str, str]:

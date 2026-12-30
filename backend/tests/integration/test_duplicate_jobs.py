@@ -77,6 +77,114 @@ async def test_job_moved_to_a_new_link_does_not_block_the_batch():
     ]
 
 
+async def _closed_job(title="Product Manager", days_old=60, status="expired", ext="old-1") -> uuid.UUID:
+    """A company-board job from a while ago, its text already emptied."""
+    from app.core.database import engine
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    link = f"https://jobs.example.com/acme/{ext}"
+    await _ingest_raw_jobs([{
+        "source_name": "curated", "source_type": "ats", "company": "Acme", "title": title, "location": "Remote",
+        "external_id": ext, "job_url": link, "apply_url": link, "raw_description": "Old text",
+    }])
+    async with engine.begin() as conn:
+        return (await conn.execute(text(
+            "UPDATE jobs SET status = :s, discovered_at = :d, last_seen_at = :d, raw_description = NULL, "
+            "raw_description_en = 'Old translation' WHERE external_id = :e RETURNING id"
+        ), {"s": status, "d": NOW - timedelta(days=days_old), "e": ext})).scalar_one()
+
+
+def _listing(ext, source="curated", title="Product Manager") -> dict:
+    link = f"https://jobs.example.com/acme/{ext}"
+    return {"source_name": source, "source_type": "ats", "company": "Acme", "title": title, "location": "Remote",
+            "external_id": ext, "job_url": link, "apply_url": link, "raw_description": f"Text of {ext}"}
+
+
+async def _jobs() -> dict:
+    from app.core.database import engine
+
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text(
+            "SELECT id, status, job_url, apply_url, raw_description, raw_description_en, discovered_at, last_seen_at FROM jobs"
+        ))).all()
+    return {r.id: r for r in rows}
+
+
+async def test_a_closed_job_its_company_lists_again_is_reopened(client):
+    """The new listing matched the closed job by company, title and place, so
+    it was skipped as known while the job stayed closed and hidden."""
+    from app.core.database import engine
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    job_id = await _closed_job()
+    # Listed twice (two teams): the first is taken, the second changes nothing.
+    await _ingest_raw_jobs([_listing("new-1"), _listing("new-2")])
+
+    jobs = await _jobs()
+    assert list(jobs) == [job_id]
+    job = jobs[job_id]
+    assert job.status == "scored"
+    assert job.job_url == job.apply_url == "https://jobs.example.com/acme/new-1"
+    assert (job.raw_description, job.raw_description_en) == ("Text of new-1", None)
+    assert job.discovered_at > NOW - timedelta(minutes=5) and job.last_seen_at > NOW - timedelta(minutes=5)
+    async with engine.connect() as conn:
+        assert (await conn.execute(text("SELECT count(*) FROM job_scores WHERE job_id = :j"), {"j": job_id})).scalar() == 1
+
+    # The next search finds it open and leaves it as it is.
+    await _ingest_raw_jobs([_listing("new-2")])
+    assert (await _jobs())[job_id].job_url == "https://jobs.example.com/acme/new-1"
+
+
+async def test_the_newest_closed_copy_is_the_one_reopened(client):
+    from app.core.database import engine
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    older = await _closed_job(days_old=90, ext="old-1")
+    newer = await _closed_job(title="Data Engineer", days_old=40, ext="old-2")
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE jobs SET canonical_hash = (SELECT canonical_hash FROM jobs WHERE id = :o)"), {"o": older})
+    await _ingest_raw_jobs([_listing("new-1")])
+    jobs = await _jobs()
+    assert (jobs[newer].status, jobs[older].status) == ("scored", "expired")
+
+
+async def test_other_job_sites_do_not_reopen_a_closed_job(client):
+    """They go on listing jobs that have closed."""
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    job_id = await _closed_job()
+    await _ingest_raw_jobs([_listing("x-1", source="arbeitnow")])
+    jobs = await _jobs()
+    assert list(jobs) == [job_id] and jobs[job_id].status == "expired"
+    assert jobs[job_id].job_url == "https://jobs.example.com/acme/old-1"
+
+
+async def test_a_closed_copy_stays_closed_while_another_is_open(client):
+    from app.core.database import engine
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    closed = await _closed_job(ext="old-1")
+    opened = await _closed_job(title="Data Engineer", ext="old-2", status="scored")
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE jobs SET canonical_hash = (SELECT canonical_hash FROM jobs WHERE id = :c)"), {"c": closed})
+    await _ingest_raw_jobs([_listing("new-1")])
+    jobs = await _jobs()
+    assert (jobs[closed].status, jobs[opened].status) == ("expired", "scored")
+    assert jobs[opened].job_url == "https://jobs.example.com/acme/old-2"
+
+
+async def test_a_listing_we_know_by_its_id_does_not_reopen_another_job(client):
+    """The listing is an open job that took a closed job's title."""
+    from app.workers.discovery_tasks import _ingest_raw_jobs
+
+    closed = await _closed_job(ext="old-1")
+    renamed = await _closed_job(title="Data Engineer", ext="id-2", status="scored")
+    await _ingest_raw_jobs([_listing("id-2") | {"job_url": "https://acme.example.com/careers/2"}])
+    jobs = await _jobs()
+    assert jobs[closed].status == "expired"
+    assert jobs[renamed].job_url == "https://acme.example.com/careers/2"
+
+
 @pytest.fixture
 async def client():
     from app.main import app
